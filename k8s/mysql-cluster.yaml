@@ -1,0 +1,213 @@
+
+# 1. Initialization script for replication user
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-init
+  namespace: codeassess
+data:
+  create-replication-user.sh: |
+    #!/bin/bash
+    set -e
+
+    ORDINAL="${HOSTNAME##*-}"
+
+    if [ "$ORDINAL" = "0" ]; then
+      mysql -uroot -p"${MYSQL_ROOT_PASSWORD}" <<SQL
+      CREATE USER IF NOT EXISTS '${MYSQL_REPLICATION_USER}'@'%'
+      IDENTIFIED BY '${MYSQL_REPLICATION_PASSWORD}';
+
+      GRANT REPLICATION SLAVE, REPLICATION CLIENT
+      ON *.* TO '${MYSQL_REPLICATION_USER}'@'%';
+    SQL
+    fi
+
+---
+# 2. Headless service for stable database pod DNS
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-headless
+  namespace: codeassess
+spec:
+  clusterIP: None
+  selector:
+    app: mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+
+---
+# 3. Primary database service
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql-primary
+  namespace: codeassess
+spec:
+  type: ClusterIP
+  selector:
+    statefulset.kubernetes.io/pod-name: mysql-0
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: 3306
+
+---
+# 4. MySQL StatefulSet
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+  namespace: codeassess
+spec:
+  serviceName: mysql-headless
+  replicas: 3
+  selector:
+    matchLabels:
+      app: mysql
+
+  template:
+    metadata:
+      labels:
+        app: mysql
+
+    spec:
+      terminationGracePeriodSeconds: 60
+
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          imagePullPolicy: IfNotPresent
+
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              ORDINAL="${HOSTNAME##*-}"
+              SERVER_ID=$((ORDINAL + 1))
+
+              if [ "$ORDINAL" = "0" ]; then
+                export MYSQL_DATABASE="${APP_DATABASE}"
+              else
+                unset MYSQL_DATABASE
+              fi
+
+              cat > /etc/mysql/conf.d/k8s.cnf <<EOF
+              [mysqld]
+              server-id=${SERVER_ID}
+              log-bin=mysql-bin
+              binlog-format=ROW
+              gtid-mode=ON
+              enforce-gtid-consistency=ON
+              relay-log=relay-bin
+              binlog-expire-logs-seconds=604800
+              EOF
+
+              if [ "$ORDINAL" != "0" ]; then
+                cat >> /etc/mysql/conf.d/k8s.cnf <<EOF
+              read-only=ON
+              super-read-only=ON
+              EOF
+              fi
+
+              docker-entrypoint.sh mysqld &
+              MYSQL_PID=$!
+
+              until mysqladmin ping -h 127.0.0.1 \
+                -uroot -p"${MYSQL_ROOT_PASSWORD}" --silent; do
+                sleep 3
+              done
+
+              if [ "$ORDINAL" != "0" ]; then
+                mysql -uroot -p"${MYSQL_ROOT_PASSWORD}" \
+                  -e "CHANGE REPLICATION SOURCE TO
+                  SOURCE_HOST='mysql-0.mysql-headless.codeassess.svc.cluster.local',
+                  SOURCE_PORT=3306,
+                  SOURCE_USER='${MYSQL_REPLICATION_USER}',
+                  SOURCE_PASSWORD='${MYSQL_REPLICATION_PASSWORD}',
+                  SOURCE_AUTO_POSITION=1;
+                  START REPLICA;"
+              fi
+
+              wait "$MYSQL_PID"
+
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: root-password
+
+            - name: APP_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: database
+
+            - name: MYSQL_REPLICATION_USER
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: replication-user
+
+            - name: MYSQL_REPLICATION_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mysql-secret
+                  key: replication-password
+
+          ports:
+            - containerPort: 3306
+              name: mysql
+
+          volumeMounts:
+            - name: mysql-storage
+              mountPath: /var/lib/mysql
+
+            - name: mysql-init
+              mountPath: /docker-entrypoint-initdb.d/create-replication-user.sh
+              subPath: create-replication-user.sh
+
+          readinessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD"
+            initialDelaySeconds: 15
+            periodSeconds: 10
+
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - mysqladmin ping -h 127.0.0.1 -uroot -p"$MYSQL_ROOT_PASSWORD"
+            initialDelaySeconds: 60
+            periodSeconds: 20
+
+          resources:
+            requests:
+              memory: "256Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+
+      volumes:
+        - name: mysql-init
+          configMap:
+            name: mysql-init
+            defaultMode: 0755
+
+  volumeClaimTemplates:
+    - metadata:
+        name: mysql-storage
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi

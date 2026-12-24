@@ -1,0 +1,23 @@
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mysql-config
+data:
+  primary.cnf: |
+    [mysqld]
+    server-id=1
+    log-bin=mysql-bin
+    binlog-format=ROW
+    gtid-mode=ON
+    enforce-gtid-consistency=ON
+
+  replica.cnf: |
+    [mysqld]
+    server-id=2
+    log-bin=mysql-bin
+    relay-log=relay-bin
+    read-only=ON
+    super-read-only=ON
+    gtid-mode=ON
+    enforce-gtid-consistency=ON
