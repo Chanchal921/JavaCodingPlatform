@@ -1,0 +1,130 @@
+name: Java Coding Platform CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend tests (Java 21 / Maven)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: finalProject/backend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Build and run backend tests
+        run: mvn --batch-mode --no-transfer-progress verify
+
+  frontend:
+    name: Frontend build and tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: finalProject/frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: finalProject/frontend/package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run frontend tests when a test script is defined
+        run: npm run test --if-present
+
+      - name: Build frontend
+        run: npm run build
+
+  validate:
+    name: Validate Kubernetes and Compose configuration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate Kubernetes manifests
+        uses: docker://ghcr.io/yannh/kubeconform:v0.6.7
+        with:
+          args: -strict -summary /github/workspace/finalProject/k8s
+
+      - name: Validate Docker Compose configuration
+        env:
+          MYSQL_ROOT_PASSWORD: ci-placeholder-only
+        run: docker compose -f finalProject/docker-compose.yml config --quiet
+
+  docker-images:
+    name: Build Docker images (no push)
+    runs-on: ubuntu-latest
+    needs:
+      - backend
+      - frontend
+      - validate
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: finalProject/backend
+          file: finalProject/backend/Dockerfile
+          tags: codeassess/backend:ci
+          push: false
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Build frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: finalProject/frontend
+          file: finalProject/frontend/Dockerfile
+          tags: codeassess/frontend:ci
+          push: false
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Build code execution service image
+        uses: docker/build-push-action@v6
+        with:
+          context: finalProject/code-execution-service
+          file: finalProject/code-execution-service/Dockerfile
+          tags: codeassess/code-execution-service:ci
+          push: false
+          cache-from: type=gha,scope=executor
+          cache-to: type=gha,mode=max,scope=executor
+
+      - name: Build isolated Java sandbox image
+        uses: docker/build-push-action@v6
+        with:
+          context: finalProject/code-execution-service
+          file: finalProject/code-execution-service/Dockerfile.sandbox
+          tags: codeassess/java-sandbox:ci
+          push: false
+          cache-from: type=gha,scope=sandbox
+          cache-to: type=gha,mode=max,scope=sandbox
